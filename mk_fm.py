@@ -508,7 +508,7 @@ def validate_generated_catalogs(
 
 def main() -> None:
     cfg.validate_config()
-    cfg.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    cfg.CATALOG_DIR.mkdir(parents=True, exist_ok=True)
     fields = build_field_dict()
 
     best_df = generate_best_catalog(fields)
@@ -534,7 +534,7 @@ def main() -> None:
 
     from plot_figures import make_synthetic_catalog_figures
     make_synthetic_catalog_figures(best_df=best_df)
-    print(f"Saved synthetic catalog figures in: {cfg.OUTPUT_DIR}")
+    print(f"Saved synthetic catalog figures in: {cfg.CATALOG_DIR}")
 
 if __name__ == "__main__":
     main()

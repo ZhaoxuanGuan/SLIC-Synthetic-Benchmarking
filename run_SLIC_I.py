@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+from numba import njit, prange
 
 from config import (
     COARSE_A_STEP,
@@ -19,7 +20,6 @@ from config import (
     SEARCH_MODE,
     SLIC_PERTURBATION_DRAWS,
 )
-from numba import njit, prange
 from common import (
     MethodSpec,
     PreparedCatalog,
@@ -33,6 +33,7 @@ from common import (
 from run_SLIC import (
     catalog_uncertainty_prior,
     make_perturbation_ensemble,
+    prepare_slic_kernel_inputs,
 )
 
 
@@ -46,131 +47,91 @@ METHOD_SPEC = MethodSpec(
 )
 
 
-@njit(cache=True, fastmath=True, inline="always")
-def _instability_plane1_share(
-    sigma1, tau1, sigma2, tau2, friction_mu, tol
-):
-    """Plane-1 win share (1.0, 0.5, or 0.0) using fault instability I = (tau - mu*(sigma_n - 1)) / denom."""
-    m1 = tau1 - friction_mu * sigma1
-    m2 = tau2 - friction_mu * sigma2
-    if m1 > m2 + tol:
-        return 1.0
-    if m2 > m1 + tol:
-        return 0.0
-    return 0.5
-
-
 @njit(cache=True, fastmath=True)
 def _mean_objective(
-    v11,
-    v12,
-    v13,
-    v21,
-    v22,
-    v23,
-    v31,
-    v32,
-    v33,
-    phi_values,
-    original_slip1,
-    original_slip2,
-    perturbed_normal1,
-    perturbed_normal2,
-    event_weights,
-    weight_sum,
-    friction_mu,
+    v11, v12, v13, v21, v22, v23, v31, v32, v33,
+    phi_values, original_slip1, original_slip2,
+    n1x, n1y, n1z, n2x, n2y, n2z, c_dot1, c_dot2,
+    event_weights, inv_weight_sum,
+    mu_f32, tol_f32,
+    totals, base_sn1, p1_2sq, a_dot1, ps1_2,
+    base_sn2, p2_2sq, a_dot2, ps2_2,
 ):
-    """Mean log-likelihood over phi_values at fixed principal axes (v1, v2, v3)."""
+    """Mean log-likelihood over phi_values at fixed principal axes (float32 SIMD kernel)."""
     n_events = event_weights.size
-    draws = perturbed_normal1.shape[1]
+    draws = n1x.shape[1]
     n_phi = phi_values.size
     inverse_draws = 1.0 / draws
-    tol = 1.0e-12 * (friction_mu + math.sqrt(1.0 + friction_mu * friction_mu))
+    zero = np.float32(0.0)
+    one = np.float32(1.0)
+    half = np.float32(0.5)
+    tau_eps = np.float32(1.0e-5)
 
-    totals = np.zeros(n_phi, dtype=np.float64)
-    p1a = np.empty(draws, dtype=np.float64)
-    p2a = np.empty(draws, dtype=np.float64)
-    p3a = np.empty(draws, dtype=np.float64)
-    a1_base = np.empty(draws, dtype=np.float64)
-    p2sq1 = np.empty(draws, dtype=np.float64)
-
-    p1b = np.empty(draws, dtype=np.float64)
-    p2b = np.empty(draws, dtype=np.float64)
-    p3b = np.empty(draws, dtype=np.float64)
-    a2_base = np.empty(draws, dtype=np.float64)
-    p2sq2 = np.empty(draws, dtype=np.float64)
+    for phi_index in range(n_phi):
+        totals[phi_index] = 0.0
 
     for event in range(n_events):
         w_evt = event_weights[event]
-        ox1 = original_slip1[event, 0]
-        oy1 = original_slip1[event, 1]
-        oz1 = original_slip1[event, 2]
-        s1_1 = ox1 * v11 + oy1 * v12 + oz1 * v13
-        s1_2 = ox1 * v21 + oy1 * v22 + oz1 * v23
-        s1_3 = ox1 * v31 + oy1 * v32 + oz1 * v33
+        s1x, s1y, s1z = original_slip1[event, 0], original_slip1[event, 1], original_slip1[event, 2]
+        sv1_1 = s1x * v11 + s1y * v12 + s1z * v13
+        sv1_2 = s1x * v21 + s1y * v22 + s1z * v23
+        sv1_3 = s1x * v31 + s1y * v32 + s1z * v33
 
-        ox2 = original_slip2[event, 0]
-        oy2 = original_slip2[event, 1]
-        oz2 = original_slip2[event, 2]
-        s2_1 = ox2 * v11 + oy2 * v12 + oz2 * v13
-        s2_2 = ox2 * v21 + oy2 * v22 + oz2 * v23
-        s2_3 = ox2 * v31 + oy2 * v32 + oz2 * v33
+        s2x, s2y, s2z = original_slip2[event, 0], original_slip2[event, 1], original_slip2[event, 2]
+        sv2_1 = s2x * v11 + s2y * v12 + s2z * v13
+        sv2_2 = s2x * v21 + s2y * v22 + s2z * v23
+        sv2_3 = s2x * v31 + s2y * v32 + s2z * v33
 
         for draw in range(draws):
-            nx = perturbed_normal1[event, draw, 0]
-            ny = perturbed_normal1[event, draw, 1]
-            nz = perturbed_normal1[event, draw, 2]
-            p1 = nx * v11 + ny * v12 + nz * v13
-            p2 = nx * v21 + ny * v22 + nz * v23
-            p3 = nx * v31 + ny * v32 + nz * v33
-            p1a[draw] = p1
-            p2a[draw] = p2
-            p3a[draw] = p3
-            a1_base[draw] = p1 * p1 - p3 * p3
-            p2sq1[draw] = p2 * p2
+            nx1, ny1, nz1 = n1x[event, draw], n1y[event, draw], n1z[event, draw]
+            p1_1 = nx1 * v11 + ny1 * v12 + nz1 * v13
+            p1_2 = nx1 * v21 + ny1 * v22 + nz1 * v23
+            p1_3 = nx1 * v31 + ny1 * v32 + nz1 * v33
+            p1_2sq[draw] = p1_2 * p1_2
+            base_sn1[draw] = p1_1 * p1_1 - p1_3 * p1_3
+            ps1_2[draw] = p1_2 * sv1_2
+            a_dot1[draw] = p1_1 * sv1_1 - p1_3 * sv1_3
 
-            nx = perturbed_normal2[event, draw, 0]
-            ny = perturbed_normal2[event, draw, 1]
-            nz = perturbed_normal2[event, draw, 2]
-            p1 = nx * v11 + ny * v12 + nz * v13
-            p2 = nx * v21 + ny * v22 + nz * v23
-            p3 = nx * v31 + ny * v32 + nz * v33
-            p1b[draw] = p1
-            p2b[draw] = p2
-            p3b[draw] = p3
-            a2_base[draw] = p1 * p1 - p3 * p3
-            p2sq2[draw] = p2 * p2
+            nx2, ny2, nz2 = n2x[event, draw], n2y[event, draw], n2z[event, draw]
+            p2_1 = nx2 * v11 + ny2 * v12 + nz2 * v13
+            p2_2 = nx2 * v21 + ny2 * v22 + nz2 * v23
+            p2_3 = nx2 * v31 + ny2 * v32 + nz2 * v33
+            p2_2sq[draw] = p2_2 * p2_2
+            base_sn2[draw] = p2_1 * p2_1 - p2_3 * p2_3
+            ps2_2[draw] = p2_2 * sv2_2
+            a_dot2[draw] = p2_1 * sv2_1 - p2_3 * sv2_3
 
         for phi_index in range(n_phi):
-            sigma2 = 2.0 * phi_values[phi_index] - 1.0
-            wins1 = 0.0
-            cos_sum1 = 0.0
-            cos_sum2 = 0.0
+            sigma2 = np.float32(2.0 * phi_values[phi_index] - 1.0)
+            s2sq_m1 = sigma2 * sigma2 - one
+            wins1 = zero
+            cos_sum1 = zero
+            cos_sum2 = zero
 
             for draw in range(draws):
-                sig1 = a1_base[draw] + sigma2 * p2sq1[draw]
-                q1 = (1.0 - sig1) * p1a[draw]
-                q2 = (sigma2 - sig1) * p2a[draw]
-                q3 = (-1.0 - sig1) * p3a[draw]
-                tau1 = math.sqrt(q1 * q1 + q2 * q2 + q3 * q3)
-                if tau1 > 1.0e-9:
-                    cos_sum1 += (q1 * s1_1 + q2 * s1_2 + q3 * s1_3) / tau1
+                p12 = p1_2sq[draw]
+                sn1 = base_sn1[draw] + sigma2 * p12
+                t2_1 = one + s2sq_m1 * p12
+                tau1_sq = t2_1 - sn1 * sn1
+                tau1 = np.sqrt(tau1_sq) if tau1_sq > zero else zero
+                inv_tau1 = (one / tau1) if tau1 > tau_eps else zero
+                cos_sum1 += (a_dot1[draw] + sigma2 * ps1_2[draw] - sn1 * c_dot1[event, draw]) * inv_tau1
 
-                sig2_n = a2_base[draw] + sigma2 * p2sq2[draw]
-                q1 = (1.0 - sig2_n) * p1b[draw]
-                q2 = (sigma2 - sig2_n) * p2b[draw]
-                q3 = (-1.0 - sig2_n) * p3b[draw]
-                tau2 = math.sqrt(q1 * q1 + q2 * q2 + q3 * q3)
-                if tau2 > 1.0e-9:
-                    cos_sum2 += (q1 * s2_1 + q2 * s2_2 + q3 * s2_3) / tau2
+                p22 = p2_2sq[draw]
+                sn2 = base_sn2[draw] + sigma2 * p22
+                t2_2 = one + s2sq_m1 * p22
+                tau2_sq = t2_2 - sn2 * sn2
+                tau2 = np.sqrt(tau2_sq) if tau2_sq > zero else zero
+                inv_tau2 = (one / tau2) if tau2 > tau_eps else zero
+                cos_sum2 += (a_dot2[draw] + sigma2 * ps2_2[draw] - sn2 * c_dot2[event, draw]) * inv_tau2
 
-                wins1 += _instability_plane1_share(
-                    sig1, tau1, sig2_n, tau2, friction_mu, tol
-                )
+                m1 = tau1 - mu_f32 * sn1
+                m2 = tau2 - mu_f32 * sn2
+                wins1 += one if m1 > m2 + tol_f32 else (zero if m2 > m1 + tol_f32 else half)
 
-            log_likelihood1 = inverse_draws * cos_sum1
-            log_likelihood2 = inverse_draws * cos_sum2
-            weight1 = wins1 * inverse_draws
+            log_likelihood1 = inverse_draws * float(cos_sum1)
+            log_likelihood2 = inverse_draws * float(cos_sum2)
+            weight1 = float(wins1) * inverse_draws
             if weight1 <= 1.0e-15:
                 log_mixture = log_likelihood2
             elif weight1 >= 1.0 - 1.0e-15:
@@ -180,14 +141,12 @@ def _mean_objective(
                 term2 = math.log(1.0 - weight1) + log_likelihood2
                 maximum = max(term1, term2)
                 log_mixture = maximum + math.log(
-                    math.exp(term1 - maximum)
-                    + math.exp(term2 - maximum)
+                    math.exp(term1 - maximum) + math.exp(term2 - maximum)
                 )
             totals[phi_index] += log_mixture * w_evt
 
     best_value = -1.0e300
     best_phi = 0.0
-    inv_weight_sum = 1.0 / weight_sum
     for phi_index in range(n_phi):
         value = totals[phi_index] * inv_weight_sum
         if value > best_value:
@@ -198,140 +157,97 @@ def _mean_objective(
 
 @njit(cache=True, fastmath=True)
 def _mean_objective_mu_grid(
-    v11,
-    v12,
-    v13,
-    v21,
-    v22,
-    v23,
-    v31,
-    v32,
-    v33,
-    phi_values,
-    original_slip1,
-    original_slip2,
-    perturbed_normal1,
-    perturbed_normal2,
-    event_weights,
-    weight_sum,
-    friction_values,
+    v11, v12, v13, v21, v22, v23, v31, v32, v33,
+    phi_values, original_slip1, original_slip2,
+    n1x, n1y, n1z, n2x, n2y, n2z, c_dot1, c_dot2,
+    event_weights, inv_weight_sum,
+    mu_f32s, tols_f32,
+    totals, wins1, base_sn1, p1_2sq, a_dot1, ps1_2,
+    base_sn2, p2_2sq, a_dot2, ps2_2,
+    best_values, best_phis,
 ):
-    n_mu = friction_values.size
-    best_values = np.full(n_mu, -1.0e300, dtype=np.float64)
-    best_phis = np.zeros(n_mu, dtype=np.float64)
-    if n_mu == 1:
-        val, phi = _mean_objective(
-            v11, v12, v13, v21, v22, v23, v31, v32, v33,
-            phi_values, original_slip1, original_slip2,
-            perturbed_normal1, perturbed_normal2,
-            event_weights, weight_sum, friction_values[0],
-        )
-        best_values[0] = val
-        best_phis[0] = phi
-        return best_values, best_phis
-
+    """Evaluate all friction_values with shared projections (float32 SIMD kernel)."""
+    n_mu = mu_f32s.size
     n_events = event_weights.size
-    draws = perturbed_normal1.shape[1]
+    draws = n1x.shape[1]
     n_phi = phi_values.size
     inverse_draws = 1.0 / draws
-    totals = np.zeros((n_phi, n_mu), dtype=np.float64)
-    wins1 = np.zeros(n_mu, dtype=np.float64)
-    tols = np.empty(n_mu, dtype=np.float64)
-    for mu_index in range(n_mu):
-        mu_val = friction_values[mu_index]
-        tols[mu_index] = 1.0e-12 * (mu_val + math.sqrt(1.0 + mu_val * mu_val))
+    zero = np.float32(0.0)
+    one = np.float32(1.0)
+    half = np.float32(0.5)
+    tau_eps = np.float32(1.0e-5)
 
-    p1a = np.empty(draws, dtype=np.float64)
-    p2a = np.empty(draws, dtype=np.float64)
-    p3a = np.empty(draws, dtype=np.float64)
-    a1_base = np.empty(draws, dtype=np.float64)
-    p2sq1 = np.empty(draws, dtype=np.float64)
-
-    p1b = np.empty(draws, dtype=np.float64)
-    p2b = np.empty(draws, dtype=np.float64)
-    p3b = np.empty(draws, dtype=np.float64)
-    a2_base = np.empty(draws, dtype=np.float64)
-    p2sq2 = np.empty(draws, dtype=np.float64)
+    for phi_index in range(n_phi):
+        for mu_index in range(n_mu):
+            totals[phi_index, mu_index] = 0.0
 
     for event in range(n_events):
         w_evt = event_weights[event]
-        ox1 = original_slip1[event, 0]
-        oy1 = original_slip1[event, 1]
-        oz1 = original_slip1[event, 2]
-        s1_1 = ox1 * v11 + oy1 * v12 + oz1 * v13
-        s1_2 = ox1 * v21 + oy1 * v22 + oz1 * v23
-        s1_3 = ox1 * v31 + oy1 * v32 + oz1 * v33
+        s1x, s1y, s1z = original_slip1[event, 0], original_slip1[event, 1], original_slip1[event, 2]
+        sv1_1 = s1x * v11 + s1y * v12 + s1z * v13
+        sv1_2 = s1x * v21 + s1y * v22 + s1z * v23
+        sv1_3 = s1x * v31 + s1y * v32 + s1z * v33
 
-        ox2 = original_slip2[event, 0]
-        oy2 = original_slip2[event, 1]
-        oz2 = original_slip2[event, 2]
-        s2_1 = ox2 * v11 + oy2 * v12 + oz2 * v13
-        s2_2 = ox2 * v21 + oy2 * v22 + oz2 * v23
-        s2_3 = ox2 * v31 + oy2 * v32 + oz2 * v33
+        s2x, s2y, s2z = original_slip2[event, 0], original_slip2[event, 1], original_slip2[event, 2]
+        sv2_1 = s2x * v11 + s2y * v12 + s2z * v13
+        sv2_2 = s2x * v21 + s2y * v22 + s2z * v23
+        sv2_3 = s2x * v31 + s2y * v32 + s2z * v33
 
         for draw in range(draws):
-            nx = perturbed_normal1[event, draw, 0]
-            ny = perturbed_normal1[event, draw, 1]
-            nz = perturbed_normal1[event, draw, 2]
-            p1 = nx * v11 + ny * v12 + nz * v13
-            p2 = nx * v21 + ny * v22 + nz * v23
-            p3 = nx * v31 + ny * v32 + nz * v33
-            p1a[draw] = p1
-            p2a[draw] = p2
-            p3a[draw] = p3
-            a1_base[draw] = p1 * p1 - p3 * p3
-            p2sq1[draw] = p2 * p2
+            nx1, ny1, nz1 = n1x[event, draw], n1y[event, draw], n1z[event, draw]
+            p1_1 = nx1 * v11 + ny1 * v12 + nz1 * v13
+            p1_2 = nx1 * v21 + ny1 * v22 + nz1 * v23
+            p1_3 = nx1 * v31 + ny1 * v32 + nz1 * v33
+            p1_2sq[draw] = p1_2 * p1_2
+            base_sn1[draw] = p1_1 * p1_1 - p1_3 * p1_3
+            ps1_2[draw] = p1_2 * sv1_2
+            a_dot1[draw] = p1_1 * sv1_1 - p1_3 * sv1_3
 
-            nx = perturbed_normal2[event, draw, 0]
-            ny = perturbed_normal2[event, draw, 1]
-            nz = perturbed_normal2[event, draw, 2]
-            p1 = nx * v11 + ny * v12 + nz * v13
-            p2 = nx * v21 + ny * v22 + nz * v23
-            p3 = nx * v31 + ny * v32 + nz * v33
-            p1b[draw] = p1
-            p2b[draw] = p2
-            p3b[draw] = p3
-            a2_base[draw] = p1 * p1 - p3 * p3
-            p2sq2[draw] = p2 * p2
+            nx2, ny2, nz2 = n2x[event, draw], n2y[event, draw], n2z[event, draw]
+            p2_1 = nx2 * v11 + ny2 * v12 + nz2 * v13
+            p2_2 = nx2 * v21 + ny2 * v22 + nz2 * v23
+            p2_3 = nx2 * v31 + ny2 * v32 + nz2 * v33
+            p2_2sq[draw] = p2_2 * p2_2
+            base_sn2[draw] = p2_1 * p2_1 - p2_3 * p2_3
+            ps2_2[draw] = p2_2 * sv2_2
+            a_dot2[draw] = p2_1 * sv2_1 - p2_3 * sv2_3
 
         for phi_index in range(n_phi):
-            sigma2 = 2.0 * phi_values[phi_index] - 1.0
+            sigma2 = np.float32(2.0 * phi_values[phi_index] - 1.0)
+            s2sq_m1 = sigma2 * sigma2 - one
             for mu_index in range(n_mu):
-                wins1[mu_index] = 0.0
-            cos_sum1 = 0.0
-            cos_sum2 = 0.0
+                wins1[mu_index] = zero
+            cos_sum1 = zero
+            cos_sum2 = zero
 
             for draw in range(draws):
-                sig1 = a1_base[draw] + sigma2 * p2sq1[draw]
-                q1 = (1.0 - sig1) * p1a[draw]
-                q2 = (sigma2 - sig1) * p2a[draw]
-                q3 = (-1.0 - sig1) * p3a[draw]
-                tau1 = math.sqrt(q1 * q1 + q2 * q2 + q3 * q3)
-                if tau1 > 1.0e-9:
-                    cos_sum1 += (q1 * s1_1 + q2 * s1_2 + q3 * s1_3) / tau1
+                p12 = p1_2sq[draw]
+                sn1 = base_sn1[draw] + sigma2 * p12
+                t2_1 = one + s2sq_m1 * p12
+                tau1_sq = t2_1 - sn1 * sn1
+                tau1 = np.sqrt(tau1_sq) if tau1_sq > zero else zero
+                inv_tau1 = (one / tau1) if tau1 > tau_eps else zero
+                cos_sum1 += (a_dot1[draw] + sigma2 * ps1_2[draw] - sn1 * c_dot1[event, draw]) * inv_tau1
 
-                sig2_n = a2_base[draw] + sigma2 * p2sq2[draw]
-                q1 = (1.0 - sig2_n) * p1b[draw]
-                q2 = (sigma2 - sig2_n) * p2b[draw]
-                q3 = (-1.0 - sig2_n) * p3b[draw]
-                tau2 = math.sqrt(q1 * q1 + q2 * q2 + q3 * q3)
-                if tau2 > 1.0e-9:
-                    cos_sum2 += (q1 * s2_1 + q2 * s2_2 + q3 * s2_3) / tau2
+                p22 = p2_2sq[draw]
+                sn2 = base_sn2[draw] + sigma2 * p22
+                t2_2 = one + s2sq_m1 * p22
+                tau2_sq = t2_2 - sn2 * sn2
+                tau2 = np.sqrt(tau2_sq) if tau2_sq > zero else zero
+                inv_tau2 = (one / tau2) if tau2 > tau_eps else zero
+                cos_sum2 += (a_dot2[draw] + sigma2 * ps2_2[draw] - sn2 * c_dot2[event, draw]) * inv_tau2
 
                 for mu_index in range(n_mu):
-                    wins1[mu_index] += _instability_plane1_share(
-                        sig1,
-                        tau1,
-                        sig2_n,
-                        tau2,
-                        friction_values[mu_index],
-                        tols[mu_index],
-                    )
+                    mu_val = mu_f32s[mu_index]
+                    tol = tols_f32[mu_index]
+                    m1 = tau1 - mu_val * sn1
+                    m2 = tau2 - mu_val * sn2
+                    wins1[mu_index] += one if m1 > m2 + tol else (zero if m2 > m1 + tol else half)
 
-            log_likelihood1 = inverse_draws * cos_sum1
-            log_likelihood2 = inverse_draws * cos_sum2
+            log_likelihood1 = inverse_draws * float(cos_sum1)
+            log_likelihood2 = inverse_draws * float(cos_sum2)
             for mu_index in range(n_mu):
-                weight1 = wins1[mu_index] * inverse_draws
+                weight1 = float(wins1[mu_index]) * inverse_draws
                 if weight1 <= 1.0e-15:
                     log_mixture = log_likelihood2
                 elif weight1 >= 1.0 - 1.0e-15:
@@ -341,12 +257,13 @@ def _mean_objective_mu_grid(
                     term2 = math.log(1.0 - weight1) + log_likelihood2
                     maximum = max(term1, term2)
                     log_mixture = maximum + math.log(
-                        math.exp(term1 - maximum)
-                        + math.exp(term2 - maximum)
+                        math.exp(term1 - maximum) + math.exp(term2 - maximum)
                     )
                 totals[phi_index, mu_index] += log_mixture * w_evt
 
-    inv_weight_sum = 1.0 / weight_sum
+    for mu_index in range(n_mu):
+        best_values[mu_index] = -1.0e300
+        best_phis[mu_index] = 0.0
     for phi_index in range(n_phi):
         for mu_index in range(n_mu):
             value = totals[phi_index, mu_index] * inv_weight_sum
@@ -354,37 +271,40 @@ def _mean_objective_mu_grid(
                 best_values[mu_index] = value
                 best_phis[mu_index] = phi_values[phi_index]
 
-    return best_values, best_phis
-
 
 @njit(parallel=True, cache=True)
 def _search_grid(
-    a1_values,
-    a2_values,
-    a3_values,
-    phi_values,
-    cos_a1,
-    sin_a1,
-    cos_a2,
-    sin_a2,
-    cos_a3,
-    sin_a3,
-    original_slip1,
-    original_slip2,
-    perturbed_normal1,
-    perturbed_normal2,
-    event_weights,
-    weight_sum,
-    friction_mu,
-    allow_symmetry_dedup,
+    a1_values, a2_values, a3_values, phi_values,
+    cos_a1, sin_a1, cos_a2, sin_a2, cos_a3, sin_a3,
+    original_slip1, original_slip2,
+    n1x, n1y, n1z, n2x, n2y, n2z, c_dot1, c_dot2,
+    event_weights, weight_sum, friction_mu, allow_symmetry_dedup,
 ):
     jobs = a1_values.size * a3_values.size
     values = np.full(jobs, -1.0e30, dtype=np.float64)
     parameters = np.zeros((jobs, 4), dtype=np.float64)
+    mu_f32 = np.float32(friction_mu)
+    tol_f32 = np.float32(1.0e-6 * (friction_mu + math.sqrt(1.0 + friction_mu * friction_mu)))
+    draws = n1x.shape[1]
+    n_phi = phi_values.size
+    inv_weight_sum = 1.0 / weight_sum
+
     for job in prange(jobs):
         index1 = job // a3_values.size
         index3 = job % a3_values.size
         local_best = -1.0e300
+        c1, s1 = cos_a1[index1], sin_a1[index1]
+        c3, s3 = cos_a3[index3], sin_a3[index3]
+        totals = np.empty(n_phi, dtype=np.float64)
+        base_sn1 = np.empty(draws, dtype=np.float32)
+        p1_2sq = np.empty(draws, dtype=np.float32)
+        a_dot1 = np.empty(draws, dtype=np.float32)
+        ps1_2 = np.empty(draws, dtype=np.float32)
+        base_sn2 = np.empty(draws, dtype=np.float32)
+        p2_2sq = np.empty(draws, dtype=np.float32)
+        a_dot2 = np.empty(draws, dtype=np.float32)
+        ps2_2 = np.empty(draws, dtype=np.float32)
+
         for index2 in range(a2_values.size):
             a2_val = a2_values[index2]
             if allow_symmetry_dedup:
@@ -392,27 +312,17 @@ def _search_grid(
                     continue
                 if a1_values[index1] >= 180.0 - 1.0e-6 and abs(a2_val - 90.0) <= 1.0e-6:
                     continue
-            c1, s1 = cos_a1[index1], sin_a1[index1]
             c2, s2 = cos_a2[index2], sin_a2[index2]
-            c3, s3 = cos_a3[index3], sin_a3[index3]
             value, phi = _mean_objective(
-                c1 * c3 - s1 * c2 * s3,
-                s1 * c3 + c1 * c2 * s3,
-                s2 * s3,
-                -c1 * s3 - s1 * c2 * c3,
-                -s1 * s3 + c1 * c2 * c3,
-                s2 * c3,
-                s1 * s2,
-                -c1 * s2,
-                c2,
-                phi_values,
-                original_slip1,
-                original_slip2,
-                perturbed_normal1,
-                perturbed_normal2,
-                event_weights,
-                weight_sum,
-                friction_mu,
+                np.float32(c1 * c3 - s1 * c2 * s3), np.float32(s1 * c3 + c1 * c2 * s3), np.float32(s2 * s3),
+                np.float32(-c1 * s3 - s1 * c2 * c3), np.float32(-s1 * s3 + c1 * c2 * c3), np.float32(s2 * c3),
+                np.float32(s1 * s2), np.float32(-c1 * s2), np.float32(c2),
+                phi_values, original_slip1, original_slip2,
+                n1x, n1y, n1z, n2x, n2y, n2z, c_dot1, c_dot2,
+                event_weights, inv_weight_sum,
+                mu_f32, tol_f32,
+                totals, base_sn1, p1_2sq, a_dot1, ps1_2,
+                base_sn2, p2_2sq, a_dot2, ps2_2,
             )
             if value > local_best:
                 local_best = value
@@ -426,33 +336,47 @@ def _search_grid(
 
 @njit(parallel=True, cache=True)
 def _search_grid_mu_grid(
-    a1_values,
-    a2_values,
-    a3_values,
-    phi_values,
-    cos_a1,
-    sin_a1,
-    cos_a2,
-    sin_a2,
-    cos_a3,
-    sin_a3,
-    original_slip1,
-    original_slip2,
-    perturbed_normal1,
-    perturbed_normal2,
-    event_weights,
-    weight_sum,
-    friction_values,
-    allow_symmetry_dedup,
+    a1_values, a2_values, a3_values, phi_values,
+    cos_a1, sin_a1, cos_a2, sin_a2, cos_a3, sin_a3,
+    original_slip1, original_slip2,
+    n1x, n1y, n1z, n2x, n2y, n2z, c_dot1, c_dot2,
+    event_weights, weight_sum, friction_values, allow_symmetry_dedup,
 ):
-    jobs = a1_values.size * a3_values.size
     n_mu = friction_values.size
+    jobs = a1_values.size * a3_values.size
     values = np.full((jobs, n_mu), -1.0e30, dtype=np.float64)
     parameters = np.zeros((jobs, n_mu, 4), dtype=np.float64)
+    mu_f32s = np.empty(n_mu, dtype=np.float32)
+    tols_f32 = np.empty(n_mu, dtype=np.float32)
+    for mu_index in range(n_mu):
+        mu_val = friction_values[mu_index]
+        mu_f32s[mu_index] = np.float32(mu_val)
+        tols_f32[mu_index] = np.float32(
+            1.0e-6 * (mu_val + math.sqrt(1.0 + mu_val * mu_val))
+        )
+    draws = n1x.shape[1]
+    n_phi = phi_values.size
+    inv_weight_sum = 1.0 / weight_sum
+
     for job in prange(jobs):
         index1 = job // a3_values.size
         index3 = job % a3_values.size
         local_best = np.full(n_mu, -1.0e300, dtype=np.float64)
+        c1, s1 = cos_a1[index1], sin_a1[index1]
+        c3, s3 = cos_a3[index3], sin_a3[index3]
+        totals = np.empty((n_phi, n_mu), dtype=np.float64)
+        wins1 = np.empty(n_mu, dtype=np.float32)
+        candidate_values = np.empty(n_mu, dtype=np.float64)
+        candidate_phis = np.empty(n_mu, dtype=np.float64)
+        base_sn1 = np.empty(draws, dtype=np.float32)
+        p1_2sq = np.empty(draws, dtype=np.float32)
+        a_dot1 = np.empty(draws, dtype=np.float32)
+        ps1_2 = np.empty(draws, dtype=np.float32)
+        base_sn2 = np.empty(draws, dtype=np.float32)
+        p2_2sq = np.empty(draws, dtype=np.float32)
+        a_dot2 = np.empty(draws, dtype=np.float32)
+        ps2_2 = np.empty(draws, dtype=np.float32)
+
         for index2 in range(a2_values.size):
             a2_val = a2_values[index2]
             if allow_symmetry_dedup:
@@ -460,27 +384,18 @@ def _search_grid_mu_grid(
                     continue
                 if a1_values[index1] >= 180.0 - 1.0e-6 and abs(a2_val - 90.0) <= 1.0e-6:
                     continue
-            c1, s1 = cos_a1[index1], sin_a1[index1]
             c2, s2 = cos_a2[index2], sin_a2[index2]
-            c3, s3 = cos_a3[index3], sin_a3[index3]
-            candidate_values, candidate_phis = _mean_objective_mu_grid(
-                c1 * c3 - s1 * c2 * s3,
-                s1 * c3 + c1 * c2 * s3,
-                s2 * s3,
-                -c1 * s3 - s1 * c2 * c3,
-                -s1 * s3 + c1 * c2 * c3,
-                s2 * c3,
-                s1 * s2,
-                -c1 * s2,
-                c2,
-                phi_values,
-                original_slip1,
-                original_slip2,
-                perturbed_normal1,
-                perturbed_normal2,
-                event_weights,
-                weight_sum,
-                friction_values,
+            _mean_objective_mu_grid(
+                np.float32(c1 * c3 - s1 * c2 * s3), np.float32(s1 * c3 + c1 * c2 * s3), np.float32(s2 * s3),
+                np.float32(-c1 * s3 - s1 * c2 * c3), np.float32(-s1 * s3 + c1 * c2 * c3), np.float32(s2 * c3),
+                np.float32(s1 * s2), np.float32(-c1 * s2), np.float32(c2),
+                phi_values, original_slip1, original_slip2,
+                n1x, n1y, n1z, n2x, n2y, n2z, c_dot1, c_dot2,
+                event_weights, inv_weight_sum,
+                mu_f32s, tols_f32,
+                totals, wins1, base_sn1, p1_2sq, a_dot1, ps1_2,
+                base_sn2, p2_2sq, a_dot2, ps2_2,
+                candidate_values, candidate_phis,
             )
             for mu_index in range(n_mu):
                 if candidate_values[mu_index] > local_best[mu_index]:
@@ -495,62 +410,27 @@ def _search_grid_mu_grid(
 
 
 def _invert_grid(
-    a1_values,
-    a2_values,
-    a3_values,
-    phi_values,
+    a1_values, a2_values, a3_values, phi_values,
     prepared: PreparedCatalog,
     perturbations: tuple[np.ndarray, np.ndarray],
     friction_mu: float,
     *,
     allow_symmetry_dedup: bool = False,
+    packed_inputs=None,
 ):
-    (
-        _,
-        _,
-        strike1,
-        dip1,
-        _,
-        strike2,
-        dip2,
-        _,
-        cos_rake1,
-        sin_rake1,
-        cos_rake2,
-        sin_rake2,
-        event_weights,
-        weight_sum,
-        _,
-        _,
-    ) = prepared.kernel_data
-    original_slip1 = np.ascontiguousarray(
-        cos_rake1[:, None] * strike1 + sin_rake1[:, None] * dip1
-    )
-    original_slip2 = np.ascontiguousarray(
-        cos_rake2[:, None] * strike2 + sin_rake2[:, None] * dip2
+    slip1, slip2, kernel_inputs, event_weights, weight_sum = (
+        prepare_slic_kernel_inputs(prepared, perturbations)
+        if packed_inputs is None
+        else packed_inputs
     )
     cos_a1, sin_a1 = make_angle_trig(a1_values)
     cos_a2, sin_a2 = make_angle_trig(a2_values)
     cos_a3, sin_a3 = make_angle_trig(a3_values)
     values, parameters = _search_grid(
-        a1_values,
-        a2_values,
-        a3_values,
-        phi_values,
-        cos_a1,
-        sin_a1,
-        cos_a2,
-        sin_a2,
-        cos_a3,
-        sin_a3,
-        original_slip1,
-        original_slip2,
-        perturbations[0],
-        perturbations[1],
-        event_weights,
-        weight_sum,
-        float(friction_mu),
-        bool(allow_symmetry_dedup),
+        a1_values, a2_values, a3_values, phi_values.astype(np.float64),
+        cos_a1, sin_a1, cos_a2, sin_a2, cos_a3, sin_a3,
+        slip1, slip2, *kernel_inputs,
+        event_weights, weight_sum, float(friction_mu), bool(allow_symmetry_dedup),
     )
     index = int(np.argmax(values))
     return (
@@ -563,35 +443,35 @@ def _invert_grid(
 
 
 def _invert_grid_mu_grid(
-    a1_values,
-    a2_values,
-    a3_values,
-    phi_values,
+    a1_values, a2_values, a3_values, phi_values,
     prepared: PreparedCatalog,
     perturbations: tuple[np.ndarray, np.ndarray],
     friction_values: np.ndarray,
     *,
     allow_symmetry_dedup: bool = False,
+    packed_inputs=None,
 ):
-    (
-        _, _, strike1, dip1, _, strike2, dip2, _,
-        cos_rake1, sin_rake1, cos_rake2, sin_rake2,
-        event_weights, weight_sum, _, _,
-    ) = prepared.kernel_data
-    original_slip1 = np.ascontiguousarray(
-        cos_rake1[:, None] * strike1 + sin_rake1[:, None] * dip1
-    )
-    original_slip2 = np.ascontiguousarray(
-        cos_rake2[:, None] * strike2 + sin_rake2[:, None] * dip2
+    if friction_values.size == 1:
+        return [
+            _invert_grid(
+                a1_values, a2_values, a3_values, phi_values,
+                prepared, perturbations, float(friction_values[0]),
+                allow_symmetry_dedup=allow_symmetry_dedup,
+                packed_inputs=packed_inputs,
+            )
+        ]
+    slip1, slip2, kernel_inputs, event_weights, weight_sum = (
+        prepare_slic_kernel_inputs(prepared, perturbations)
+        if packed_inputs is None
+        else packed_inputs
     )
     cos_a1, sin_a1 = make_angle_trig(a1_values)
     cos_a2, sin_a2 = make_angle_trig(a2_values)
     cos_a3, sin_a3 = make_angle_trig(a3_values)
     values, parameters = _search_grid_mu_grid(
-        a1_values, a2_values, a3_values, phi_values,
+        a1_values, a2_values, a3_values, phi_values.astype(np.float64),
         cos_a1, sin_a1, cos_a2, sin_a2, cos_a3, sin_a3,
-        original_slip1, original_slip2,
-        perturbations[0], perturbations[1],
+        slip1, slip2, *kernel_inputs,
         event_weights, weight_sum,
         np.ascontiguousarray(friction_values, dtype=np.float64),
         bool(allow_symmetry_dedup),
@@ -618,6 +498,7 @@ def solve_prepared(
     perturbations = make_perturbation_ensemble(
         prepared, draws=SLIC_PERTURBATION_DRAWS, seed=seed
     )
+    packed_inputs = prepare_slic_kernel_inputs(prepared, perturbations)
     mode = str(SEARCH_MODE).strip().lower()
     best = None
     friction_values = np.ascontiguousarray(
@@ -627,10 +508,8 @@ def solve_prepared(
     if mode == "one_stage":
         candidates = _invert_grid_mu_grid(
             *full_search_grids(ONE_STAGE_A_STEP, ONE_STAGE_PHI_STEP),
-            prepared,
-            perturbations,
-            friction_values,
-            allow_symmetry_dedup=True,
+            prepared, perturbations, friction_values,
+            allow_symmetry_dedup=True, packed_inputs=packed_inputs,
         )
         for friction_mu, candidate in zip(friction_values, candidates):
             record = (*candidate, float(friction_mu), None)
@@ -639,18 +518,14 @@ def solve_prepared(
     elif mode == "two_stage":
         coarse_candidates = _invert_grid_mu_grid(
             *full_search_grids(COARSE_A_STEP, COARSE_PHI_STEP),
-            prepared,
-            perturbations,
-            friction_values,
-            allow_symmetry_dedup=True,
+            prepared, perturbations, friction_values,
+            allow_symmetry_dedup=True, packed_inputs=packed_inputs,
         )
         for friction_mu, coarse in zip(friction_values, coarse_candidates):
             fine = _invert_grid(
                 *refinement_grids(*coarse[:4]),
-                prepared,
-                perturbations,
-                float(friction_mu),
-                allow_symmetry_dedup=False,
+                prepared, perturbations, float(friction_mu),
+                allow_symmetry_dedup=False, packed_inputs=packed_inputs,
             )
             chosen = coarse if coarse[4] > fine[4] else fine
             record = (*chosen, float(friction_mu), coarse)
@@ -658,8 +533,7 @@ def solve_prepared(
                 best = record
     else:
         raise ValueError(
-            f"Unknown SEARCH_MODE={SEARCH_MODE!r}; "
-            "use 'one_stage' or 'two_stage'."
+            f"Unknown SEARCH_MODE={SEARCH_MODE!r}; use 'one_stage' or 'two_stage'."
         )
 
     if best is None:
@@ -667,15 +541,7 @@ def solve_prepared(
 
     a1, a2, a3, phi, objective, friction_mu, coarse = best
     result = finish_solution(
-        a1,
-        a2,
-        a3,
-        phi,
-        friction_mu,
-        0.0,
-        objective,
-        mode,
-        METHOD_SPEC,
+        a1, a2, a3, phi, friction_mu, 0.0, objective, mode, METHOD_SPEC,
         mu_search_enabled=bool(friction_values.size > 1),
         pore_pressure_search_enabled=False,
     )

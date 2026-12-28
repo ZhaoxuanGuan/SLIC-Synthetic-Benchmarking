@@ -5,10 +5,12 @@ import os
 # Paths: every generated file stays beside this code directory.
 ROOT = Path(__file__).resolve().parent
 OUTPUT_DIR = ROOT / "output"
-INPUT_BEST_FM = OUTPUT_DIR / "best_test_fm.xlsx"
-INPUT_NOISY_FM = OUTPUT_DIR / "noisy_test_fm.csv"
-RESULT_DIR = OUTPUT_DIR / "result"
-SUMMARY_FIGURE_DIR = OUTPUT_DIR / "summary_figures"
+CATALOG_DIR = OUTPUT_DIR / "catalogs"
+INPUT_BEST_FM = CATALOG_DIR / "best_test_fm.xlsx"
+INPUT_NOISY_FM = CATALOG_DIR / "noisy_test_fm.csv"
+RESULT_DIR = OUTPUT_DIR / "results"
+SUMMARY_FIGURE_DIR = OUTPUT_DIR / "figures"
+VERIFICATION_DIR = OUTPUT_DIR / "verification"
 
 # Shared numerical controls.
 FAST_DECIMALS = 6
@@ -41,11 +43,14 @@ def result_workbook_path(method_key: str, inversion_mu: float) -> Path:
     return RESULT_DIR / f"test_{method_key}_{mu_tag(inversion_mu)}.xlsx"
 
 
+def mu_suffix(friction_mu: float) -> str:
+    """Filename suffix for an inversion mu (empty for default, e.g. '_mu0p2' otherwise)."""
+    return "" if _is_default_mu(friction_mu) else f"_{mu_tag(friction_mu)}"
+
+
 def summary_figure_dir(inversion_mu: float) -> Path:
-    """Summary figure directory for a given inversion mu."""
-    if _is_default_mu(inversion_mu):
-        return SUMMARY_FIGURE_DIR
-    return SUMMARY_FIGURE_DIR / mu_tag(inversion_mu)
+    """Summary figure directory (output/figures)."""
+    return SUMMARY_FIGURE_DIR
 
 
 DEFAULT_MECHANISM_UNCERTAINTY_DEG = 10.0

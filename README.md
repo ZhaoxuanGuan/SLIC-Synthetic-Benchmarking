@@ -1,4 +1,4 @@
-# Synthetic Benchmarking (`SLIC`)
+# SLIC Synthetic Benchmarking
 
 > Zhaoxuan Guan et al., *Robust Stress Likelihood Inversion Based on Coulomb Failure Criticality: Resolving Genuine Spatial Heterogeneity in Complex Tectonic Environments*
 
@@ -22,24 +22,25 @@ To verify the synthetic results on a desktop or laptop without generating full-s
 python run_lightweight_verification.py
 ```
 
-This uses the same catalog generator (`mk_fm.py`) and inversion modules (`run_C.py`, `run_Instability.py`, `run_misfit.py`, `run_SLIC.py`, `run_SLIC_I.py`) on smaller in-memory catalogs and writes CSV tables to `output/lightweight_verification/`:
+This uses the same catalog generator (`mk_fm.py`) and inversion modules (`run_C.py`, `run_Instability.py`, `run_misfit.py`, `run_SLIC.py`, `run_SLIC_I.py`) on smaller in-memory catalogs and writes CSV tables and 300-DPI PNG summary figures to `output/verification/`:
 
-1. `plane_selection_by_phi.csv`: single-plane selection accuracy (`C`, `I`, `misfit`) evaluated under the **true reference stress tensor**, grouped by noise level and reference stress ratio `Phi` (0.1, 0.5, 0.9). (By contrast, `Figure3` in `plot_figures.py` evaluates nodal-plane selection accuracy under each method's **inverted stress tensor**.)
-2. `ablation_five_methods.csv` & `ablation_summary.csv`: paired five-method comparison (`C`, `Instability`, `misfit`, `SLIC`, `SLIC-I`) using identical event subsets and shared perturbation seeds for `SLIC` and `SLIC-I`.
-3. `mu_sensitivity.csv` & `mu_sensitivity_summary.csv`: sensitivity to assumed inversion friction (`mu_inv` = 0.2, 0.4, 0.6, 0.8) on the `mu_true` = 0.6 synthetic catalog.
+1. `plane_selection_by_phi.csv` & `verification_plane_selection.png`: single-plane selection accuracy (`C`, `I`, `misfit`) evaluated under the **true reference stress tensor**, grouped by noise level and reference stress ratio `Phi` (0.1, 0.5, 0.9). (By contrast, `Figure3` in `plot_figures.py` evaluates nodal-plane selection accuracy under each method's **inverted stress tensor**.)
+2. `ablation_five_methods.csv`, `ablation_summary.csv`, & `verification_five_method_ablation.png`: paired five-method comparison (`C`, `Instability`, `misfit`, `SLIC`, `SLIC-I`) using identical event subsets and shared perturbation seeds for `SLIC` and `SLIC-I`.
+3. `mu_sensitivity.csv`, `mu_sensitivity_summary.csv`, & `verification_mu_sensitivity.png`: sensitivity to assumed inversion friction (`mu_inv` = 0.2, 0.4, 0.6, 0.8) on the `mu_true` = 0.6 synthetic catalog.
 
 Options:
 
 ```bash
 python run_lightweight_verification.py --preset standard   # ~8-10 min; 2 repeats, expanded regimes/P/noise
 python run_lightweight_verification.py --threads 8 --repeats 2 --sample-size 30
+python run_lightweight_verification.py --no-plots          # skip PNG generation, CSV tables only
 ```
 
 ## Full Benchmark Reproduction
 
 The full suite uses the `mu = 0.6` synthetic catalog across 9 reference stress fields (NF, SS, RF x `Phi` in {0.1, 0.5, 0.9}), 4 normalized pore pressures (`P` in {0.0, 0.3, 0.6, 0.9}), 10 noise levels (5-50 deg), 10 catalog sizes (10-100 events), and 100 repeats (360,000 inversions per `(method, mu_inv)` combination). All 5 methods (`C`, `Instability`, `misfit`, `SLIC`, `SLIC-I`) are evaluated at the default `mu_inv = 0.6`; `mu`-dependent methods are additionally evaluated at `mu_inv` in {0.2, 0.4, 0.8}.
 
-Running the full suite on a multi-core server is strongly recommended: expect roughly 1-2 days for the default `mu_inv = 0.6` benchmark and ~3-5 days for all four `mu_inv` levels on a 64-core server (scaling roughly inversely with core count). For smaller runs, reduce `N_REPEATS` or `INVERSION_MU_LEVELS` in `config.py`.
+Running the full suite on a multi-core server is strongly recommended: expect roughly 10-15 hours for the default `mu_inv = 0.6` benchmark and ~1.5-2.5 days for all four `mu_inv` levels on a 64-core server (scaling roughly inversely with core count). For smaller runs, reduce `N_REPEATS` or `INVERSION_MU_LEVELS` in `config.py`.
 
 ```bash
 python mk_fm.py           # 1. generate noise-free & noisy catalogs (mu = 0.6) and catalog figures
@@ -47,10 +48,12 @@ python run_benchmark.py   # 2. run all 5 methods across INVERSION_MU_LEVELS (mul
 python plot_figures.py    # 3. generate benchmark comparison figures for each mu_inv
 ```
 
-Synthetic catalogs are written to `output/best_test_fm.xlsx` and `output/noisy_test_fm.csv`. Inversion workbooks and figure directories are separated by assumed inversion friction (`misfit` is `mu`-independent and run once); figures (`Figure3`, `Figure4`, `Figure5`, `FigureS5`-`FigureS8`) are saved as 600-DPI `.tif`, `.pdf`, and `.eps`:
+All outputs (catalogs, workbooks, and 600-DPI `.tif`/`.pdf`/`.eps` figures) are organized into subfolders under `output/` (`misfit` is `mu`-independent and run once):
 
-- `mu_inv = 0.6` (default): `output/result/test_<method>.xlsx`, `output/summary_figures/`
-- `mu_inv = 0.2, 0.4, 0.8`: `output/result/test_<method>_mu0p*.xlsx`, `output/summary_figures/mu0p*/`
+- Catalogs (`mk_fm.py`): `output/catalogs/best_test_fm.xlsx`, `output/catalogs/noisy_test_fm.csv`, `output/catalogs/best_test_fm_p*_mu0p6.*` (Figures S1-S4)
+- Benchmark workbooks (`run_benchmark.py`): `output/results/runtime_progress.log`, `output/results/test_<method>.xlsx` (`mu_inv = 0.6`), `output/results/test_<method>_mu0p*.xlsx` (`mu_inv = 0.2, 0.4, 0.8`)
+- Benchmark figures (`plot_figures.py`): `output/figures/plane_selection_summary*.csv`, `output/figures/Figure3`-`Figure5.*`, `output/figures/FigureS5`-`FigureS8.*` (plus `_mu0p2`/`_mu0p4`/`_mu0p8` variants)
+- Lightweight verification (`run_lightweight_verification.py`): `output/verification/*.csv` and `output/verification/verification_*.png`
 
 All parameters (`STRESS_FIELD_DEFS`, `PORE_PRESSURE_LEVELS`, `INVERSION_MU_LEVELS`, `MECHANISM_NOISE_LEVELS_DEG`, `SAMPLE_SIZES`, `N_REPEATS`, `SEARCH_MODE`, `SKIP_EXISTING_RESULTS`, and `CPU_UTILIZATION_FRACTION`) are defined in `config.py`.
 

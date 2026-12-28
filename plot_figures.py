@@ -275,7 +275,7 @@ def plot_synthetic_level(
         wspace=cfg.SYNTH_SUBPLOT_WSPACE, hspace=cfg.SYNTH_SUBPLOT_HSPACE,
     )
     stem = f"best_test_fm_p{_level_label(pressure)}_mu{_level_label(mu)}{filename_suffix}"
-    save_dir = output_dir or cfg.OUTPUT_DIR
+    save_dir = output_dir or cfg.CATALOG_DIR
     tif_path, _pdf_path, eps_path = _save_figure(
         fig, save_dir / f"{stem}.tif", dpi=600, facecolor=cfg.SYNTH_FIG_BG
     )
@@ -430,30 +430,31 @@ def configure_for_mu(inversion_mu: float) -> None:
     ACTIVE_NOISY_CATALOG = cfg.INPUT_NOISY_FM
     OUTPUT_DIR = cfg.summary_figure_dir(ACTIVE_FRICTION_MU)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    sfx = cfg.mu_suffix(ACTIVE_FRICTION_MU)
     METHOD_PATHS = {
         key: cfg.result_workbook_path(key, ACTIVE_FRICTION_MU)
         for key in METHOD_ORDER
     }
-    PLANE_SELECTION_SUMMARY = OUTPUT_DIR / "plane_selection_summary.csv"
-    FIG_PLANE_SELECTION = OUTPUT_DIR / "Figure3.png"
-    FIG_SLIC_COMPACT_HEATMAPS = OUTPUT_DIR / "Figure4.png"
-    FIG_HERO_PROFILES = OUTPUT_DIR / "Figure5.png"
+    PLANE_SELECTION_SUMMARY = OUTPUT_DIR / f"plane_selection_summary{sfx}.csv"
+    FIG_PLANE_SELECTION = OUTPUT_DIR / f"Figure3{sfx}.png"
+    FIG_SLIC_COMPACT_HEATMAPS = OUTPUT_DIR / f"Figure4{sfx}.png"
+    FIG_HERO_PROFILES = OUTPUT_DIR / f"Figure5{sfx}.png"
     FIG_SLIC_PORE_HEATMAPS = {
-        pressure: OUTPUT_DIR / f"FigureS{5 + index}.png"
+        pressure: OUTPUT_DIR / f"FigureS{5 + index}{sfx}.png"
         for index, pressure in enumerate(cfg.PORE_PRESSURE_LEVELS)
     }
-    FIG_SLIC_RANK_ANGLE = OUTPUT_DIR / "supp_SLIC_rank_stress_direction.png"
-    FIG_SLIC_RANK_PHI = OUTPUT_DIR / "supp_SLIC_rank_Phi.png"
-    FIG_MIN_SAMPLE = OUTPUT_DIR / "supp_minimum_sample_size_for_joint_success.png"
-    FIG_ERROR_DECOMPOSITION = OUTPUT_DIR / "supp_error_decomposition.png"
-    LEGACY_FIG_ANGLE_DIFF = OUTPUT_DIR / "supp_angle_error_diff_mean_over_p.png"
-    LEGACY_FIG_PHI_DIFF = OUTPUT_DIR / "supp_phi_error_diff_mean_over_p.png"
+    FIG_SLIC_RANK_ANGLE = OUTPUT_DIR / f"supp_SLIC_rank_stress_direction{sfx}.png"
+    FIG_SLIC_RANK_PHI = OUTPUT_DIR / f"supp_SLIC_rank_Phi{sfx}.png"
+    FIG_MIN_SAMPLE = OUTPUT_DIR / f"supp_minimum_sample_size_for_joint_success{sfx}.png"
+    FIG_ERROR_DECOMPOSITION = OUTPUT_DIR / f"supp_error_decomposition{sfx}.png"
+    LEGACY_FIG_ANGLE_DIFF = OUTPUT_DIR / f"supp_angle_error_diff_mean_over_p{sfx}.png"
+    LEGACY_FIG_PHI_DIFF = OUTPUT_DIR / f"supp_phi_error_diff_mean_over_p{sfx}.png"
     LEGACY_ANGLE_PP_FIGS = {
-        pp: OUTPUT_DIR / f"supp_angle_error_diff_P{pp:g}.png"
+        pp: OUTPUT_DIR / f"supp_angle_error_diff_P{pp:g}{sfx}.png"
         for pp in cfg.PORE_PRESSURE_LEVELS
     }
     LEGACY_PHI_PP_FIGS = {
-        pp: OUTPUT_DIR / f"supp_phi_error_diff_P{pp:g}.png"
+        pp: OUTPUT_DIR / f"supp_phi_error_diff_P{pp:g}{sfx}.png"
         for pp in cfg.PORE_PRESSURE_LEVELS
     }
     _xlsx_cache.clear()

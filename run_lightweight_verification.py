@@ -67,7 +67,12 @@ def _parse_args() -> argparse.Namespace:
         "--out-dir",
         type=Path,
         default=None,
-        help="Output directory for CSV tables (default: output/lightweight_verification).",
+        help="Output directory for CSV tables and summary figures (default: output/verification).",
+    )
+    parser.add_argument(
+        "--no-plots",
+        action="store_true",
+        help="Skip generating PNG summary figures and only write CSV tables.",
     )
     return parser.parse_args()
 
@@ -200,6 +205,154 @@ def _solve_methods_for_sample(
     return rows
 
 
+def _plot_verification_figures(
+    sel_summary,
+    ab_summary,
+    mu_summary,
+    out_dir: Path,
+    *,
+    true_mu: float,
+    method_colors: dict[str, str],
+    dpi: int = 300,
+) -> list[Path]:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    plt.rcParams.update({
+        "font.family": "serif",
+        "font.serif": ["Times New Roman", "Times", "DejaVu Serif"],
+        "mathtext.fontset": "stix",
+        "axes.unicode_minus": False,
+        "axes.linewidth": 0.9,
+        "font.size": 10,
+        "axes.labelsize": 10.5,
+        "axes.titlesize": 11,
+        "xtick.labelsize": 9.5,
+        "ytick.labelsize": 9.5,
+        "legend.fontsize": 9.0,
+    })
+
+    saved: list[Path] = []
+
+    # 1. Plane-selection accuracy by Phi across noise levels
+    noises = sorted(sel_summary["noise_deg"].unique())
+    phis = sorted(sel_summary["Phi_true"].unique())
+    n_panels = max(1, len(noises))
+    fig, axes = plt.subplots(
+        1, n_panels, figsize=(4.0 * n_panels + 0.6, 3.8),
+        sharey=True, squeeze=False, constrained_layout=True,
+    )
+    axes_row = axes[0]
+    x = np.arange(len(phis), dtype=float)
+    width = 0.25
+    bar_specs = [
+        ("acc_C", "C (Failure criticality)", method_colors.get("C", "#9A6A00")),
+        ("acc_I", "I (Fault instability)", method_colors.get("Instability", "#2878B5")),
+        ("acc_misfit", "Misfit angle", method_colors.get("misfit", "#4E8A62")),
+    ]
+    for idx, (ax, noise) in enumerate(zip(axes_row, noises)):
+        sub = sel_summary[np.isclose(sel_summary["noise_deg"], noise)].sort_values("Phi_true")
+        for b_idx, (col, label, color) in enumerate(bar_specs):
+            vals = 100.0 * sub[col].to_numpy(dtype=float)
+            offset = (b_idx - 1) * width
+            bars = ax.bar(
+                x + offset, vals, width=width, color=color, alpha=0.88,
+                edgecolor="white", linewidth=0.5, label=label if idx == 0 else None,
+            )
+            for bar, val in zip(bars, vals):
+                ax.text(
+                    bar.get_x() + 0.5 * bar.get_width(), val + 1.0, f"{val:.1f}",
+                    ha="center", va="bottom", fontsize=7.5, color="#222222",
+                )
+        ax.set_xticks(x, [f"{p:.1f}" for p in phis])
+        ax.set_xlabel(r"Reference stress ratio, $\Phi$")
+        ax.set_title(f"Noise = {noise:g}\u00b0")
+        ax.set_ylim(45.0, 107.0)
+        ax.grid(axis="y", color="#E5E7EB", linewidth=0.6)
+        ax.spines[["top", "right"]].set_visible(False)
+    axes_row[0].set_ylabel("Nodal-plane selection accuracy (%)")
+    handles, labels = axes_row[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 1.08), ncol=3, frameon=False)
+    p1 = out_dir / "verification_plane_selection.png"
+    fig.savefig(p1, dpi=dpi, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    saved.append(p1)
+
+    # 2. Paired five-method ablation comparison (overall vs Phi = 0.5)
+    order = [m for m in ["SLIC", "SLIC-I", "C", "Instability", "misfit"] if m in set(ab_summary["method"])]
+    ab_plot = ab_summary.set_index("method").loc[order].reset_index()
+    fig, axes = plt.subplots(1, 2, figsize=(9.4, 4.0), constrained_layout=True)
+    x = np.arange(len(order), dtype=float)
+    w = 0.34
+    metric_panels = [
+        ("mean_angle_deg", "phi05_mean_angle_deg", "Mean stress direction error (\u00b0)", "(a) 3D Kagan direction error", "{:.1f}"),
+        ("mean_abs_Phi", "phi05_mean_abs_Phi", r"Mean $|\Delta\Phi|$ error", r"(b) Stress ratio $\Phi$ error", "{:.3f}"),
+    ]
+    for ax, (col_all, col_05, ylabel, title, fmt) in zip(axes, metric_panels):
+        vals_all = ab_plot[col_all].to_numpy(dtype=float)
+        vals_05 = ab_plot[col_05].to_numpy(dtype=float)
+        colors = [method_colors.get(m, "#6B7280") for m in order]
+        bars1 = ax.bar(
+            x - 0.5 * w, vals_all, width=w, color=colors, alpha=0.92,
+            edgecolor="#1F2937", linewidth=0.6, label="All reference fields",
+        )
+        bars2 = ax.bar(
+            x + 0.5 * w, vals_05, width=w, color=colors, alpha=0.45,
+            edgecolor="#1F2937", linewidth=0.6, hatch="//", label=r"$\Phi = 0.5$ subset",
+        )
+        ymax = float(np.nanmax(np.concatenate([vals_all, vals_05]))) if order else 1.0
+        for bar, val in zip(bars1, vals_all):
+            ax.text(bar.get_x() + 0.5 * bar.get_width(), val + 0.02 * ymax, fmt.format(val), ha="center", va="bottom", fontsize=8.0)
+        for bar, val in zip(bars2, vals_05):
+            ax.text(bar.get_x() + 0.5 * bar.get_width(), val + 0.02 * ymax, fmt.format(val), ha="center", va="bottom", fontsize=8.0)
+        ax.set_xticks(x, order)
+        ax.set_ylabel(ylabel)
+        ax.set_title(title)
+        ax.set_ylim(0.0, ymax * 1.18)
+        ax.grid(axis="y", color="#E5E7EB", linewidth=0.6)
+        ax.spines[["top", "right"]].set_visible(False)
+    axes[0].legend(loc="upper left", frameon=False)
+    p2 = out_dir / "verification_five_method_ablation.png"
+    fig.savefig(p2, dpi=dpi, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    saved.append(p2)
+
+    # 3. Sensitivity to assumed inversion friction coefficient mu_inv
+    mu_order = [m for m in ["SLIC", "SLIC-I", "C", "Instability"] if m in set(mu_summary["method"])]
+    mu_vals = sorted(mu_summary["friction_mu_assumed"].unique())
+    markers = {"SLIC": "o", "SLIC-I": "s", "C": "^", "Instability": "D"}
+    fig, axes = plt.subplots(1, 2, figsize=(9.2, 3.8), constrained_layout=True)
+    sens_panels = [
+        ("mean_angle_deg", "Mean stress direction error (\u00b0)", "(a) Direction error vs. assumed friction"),
+        ("mean_abs_Phi", r"Mean $|\Delta\Phi|$ error", r"(b) $|\Delta\Phi|$ error vs. assumed friction"),
+    ]
+    for idx, (ax, (col, ylabel, title)) in enumerate(zip(axes, sens_panels)):
+        ax.axvline(true_mu, color="#6B7280", linestyle="--", linewidth=1.0, label=rf"True $\mu = {true_mu:g}$" if idx == 0 else None)
+        for m in mu_order:
+            sub = mu_summary[mu_summary["method"] == m].sort_values("friction_mu_assumed")
+            ax.plot(
+                sub["friction_mu_assumed"], sub[col],
+                marker=markers.get(m, "o"), linewidth=1.8, markersize=5.8,
+                color=method_colors.get(m, "#374151"), label=m if idx == 0 else None,
+            )
+        ax.set_xticks(mu_vals, [f"{v:g}" for v in mu_vals])
+        ax.set_xlabel(r"Assumed inversion friction coefficient, $\mu_{\mathrm{inv}}$")
+        ax.set_ylabel(ylabel)
+        ax.set_title(title)
+        ax.grid(True, color="#E5E7EB", linewidth=0.6)
+        ax.spines[["top", "right"]].set_visible(False)
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 1.09), ncol=len(labels), frameon=False)
+    p3 = out_dir / "verification_mu_sensitivity.png"
+    fig.savefig(p3, dpi=dpi, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    saved.append(p3)
+
+    return saved
+
+
 def main() -> None:
     args = _parse_args()
     n_threads = _configure_threads(args.threads)
@@ -221,7 +374,7 @@ def main() -> None:
     out_dir = (
         args.out_dir
         if args.out_dir is not None
-        else cfg.OUTPUT_DIR / "lightweight_verification"
+        else cfg.VERIFICATION_DIR
     )
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -403,9 +556,22 @@ def main() -> None:
     )
     print(mu_summary.to_string(index=False, float_format=lambda x: f"{x:.4f}"), flush=True)
 
+    fig_paths: list[Path] = []
+    if not args.no_plots:
+        t3 = time.perf_counter()
+        fig_paths = _plot_verification_figures(
+            sel_summary,
+            ab_summary,
+            mu_summary,
+            out_dir,
+            true_mu=true_mu,
+            method_colors=cfg.PLOT_METHOD_COLORS,
+        )
+        print(f"\nGenerated {len(fig_paths)} verification figures in {time.perf_counter()-t3:.2f} s.", flush=True)
+
     print("\n" + "=" * 72)
     print(f"Verification complete in {time.perf_counter() - t_total:.2f} s.")
-    print(f"CSV outputs saved to: {out_dir}")
+    print(f"Outputs saved to: {out_dir}")
     print("=" * 72)
 
 
